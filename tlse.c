@@ -2104,7 +2104,7 @@ struct TLSRTCPeerConnection {
 
 static const unsigned int version_id[] = {1, 1, 1, 0};
 static const unsigned int pk_id[] = {1, 1, 7, 0};
-static const unsigned int serial_id[] = {1, 1, 2, 1, 0};
+static const unsigned int serial_id[] = {1, 1, 2, 0};
 static const unsigned int issurer_id[] = {1, 1, 4, 0};
 static const unsigned int owner_id[] = {1, 1, 6, 0};
 static const unsigned int validity_id[] = {1, 1, 5, 0};
@@ -10960,10 +10960,11 @@ void print_index(const unsigned int *fields) {
     }
 }
 
-int _is_field(const unsigned int *fields, const unsigned int *prefix) {
+/* fields may still hold values of other nodes after the first level entries */
+int _is_field(const unsigned int *fields, int level, const unsigned int *prefix) {
     int i = 0;
     while (prefix[i]) {
-        if (fields[i] != prefix[i])
+        if ((i >= level) || (fields[i] != prefix[i]))
             return 0;
         i++;
     }
@@ -11507,7 +11508,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                         cert_data = &buffer[start_pos];
                     }
                     /*  private key on server or public key on client */
-                    if ((!cert->version) && (_is_field(fields, priv_der_id))) {
+                    if ((!cert->version) && (_is_field(fields, level, priv_der_id))) {
                         TLS_FREE(cert->der_bytes);
                         temp = length + (pos - start_pos);
                         cert->der_bytes = (unsigned char *)TLS_MALLOC(temp);
@@ -11531,7 +11532,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
             }
             local_has_key = 0;
             _private_asn1_parse(context, cert, &buffer[pos], length, level + 1, fields, &local_has_key, client_cert, top_oid, &local_chain);
-            if ((((local_has_key) && (context) && ((!context->is_server) || (client_cert))) || (!context)) && (_is_field(fields, pk_id))) {
+            if ((((local_has_key) && (context) && ((!context->is_server) || (client_cert))) || (!context)) && (_is_field(fields, level, pk_id))) {
                 TLS_FREE(cert->der_bytes);
                 temp = length + (pos - start_pos);
                 cert->der_bytes = (unsigned char *)TLS_MALLOC(temp);
@@ -11554,7 +11555,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     break;
                 case 0x02:
                     /*  integer */
-                    if (_is_field(fields, pk_id)) {
+                    if (_is_field(fields, level, pk_id)) {
                         if (has_key)
                             *has_key = 1;
 
@@ -11564,9 +11565,9 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                         if (idx == 2)
                             tls_certificate_set_exponent(cert, &buffer[pos], length);
                     } else
-                    if (_is_field(fields, serial_id))
+                    if (_is_field(fields, level, serial_id))
                         tls_certificate_set_serial(cert, &buffer[pos], length);
-                    if (_is_field(fields, version_id)) {
+                    if (_is_field(fields, level, version_id)) {
                         if (length == 1)
                             cert->version = buffer[pos];
 #ifdef TLS_X509_V1_SUPPORT
@@ -11580,7 +11581,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                         fields_temp[0] = fields[level - 2];
                         fields_temp[1] = fields[level - 1];
                         fields_temp[2] = 0;
-                        if (_is_field(fields_temp, priv_id))
+                        if (_is_field(fields_temp, 2, priv_id))
                             tls_certificate_set_priv(cert, &buffer[pos], length);
                     }
                     DEBUG_PRINT1("INTEGER(%i): ", length);
@@ -11594,7 +11595,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     DEBUG_PRINT0("\n");
                     break;
                 case 0x03:
-                    if (_is_field(fields, pk_id)) {
+                    if (_is_field(fields, level, pk_id)) {
                         if (has_key)
                             *has_key = 1;
                     }
@@ -11605,7 +11606,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     if ((level == 2) && (idx == 3) && (fields[0] == 1)) {
                         tls_certificate_set_sign_key(cert, &buffer[pos], length);
                     } else
-                    if ((cert->ec_algorithm) && (_is_field(fields, pk_id))) {
+                    if ((cert->ec_algorithm) && (_is_field(fields, level, pk_id))) {
                         tls_certificate_set_key(cert, &buffer[pos], length);
                     } else {
                         if ((length > 256) && (buffer[pos] == 0x00))
@@ -11635,7 +11636,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     }
                     break;
                 case 0x04:
-                    if ((top_oid) && (_is_field(fields, ecc_priv_id)) && (!cert->priv)) {
+                    if ((top_oid) && (_is_field(fields, level, ecc_priv_id)) && (!cert->priv)) {
                         DEBUG_PRINT1("BINARY STRING(%i): ", length);
                         DEBUG_DUMP_HEX(&buffer[pos], length);
                         DEBUG_PRINT0("\n");
@@ -11648,7 +11649,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     break;
                 case 0x06:
                     /*  object identifier */
-                    if (_is_field(fields, pk_id)) {
+                    if (_is_field(fields, level, pk_id)) {
 #ifdef TLS_ECDSA_SUPPORTED
                         if ((length == 8) || (length == 5))
                             tls_certificate_set_algorithm(context, &cert->ec_algorithm, &buffer[pos], length);
@@ -11656,7 +11657,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
 #endif
                             tls_certificate_set_algorithm(context, &cert->key_algorithm, &buffer[pos], length);
                     }
-                    if (_is_field(fields, algorithm_id))
+                    if (_is_field(fields, level, algorithm_id))
                         tls_certificate_set_algorithm(context, &cert->algorithm, &buffer[pos], length);
 
                     DEBUG_PRINT1("OBJECT IDENTIFIER(%i): ", length);
@@ -11690,7 +11691,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     DEBUG_DUMP(&buffer[pos], length);
                     DEBUG_PRINT0("]\n");
 
-                    if (_is_field(fields, validity_id)) {
+                    if (_is_field(fields, level, validity_id)) {
                         if (idx == 1)
                             tls_certificate_set_copy_date(&cert->not_before, &buffer[pos], length);
                         else
@@ -11715,7 +11716,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                 case 0x1C:
                 case 0x1D:
                 case 0x1E:
-                    if (_is_field(fields, issurer_id)) {
+                    if (_is_field(fields, level, issurer_id)) {
                         if (_is_oid(oid, country_oid, 3))
                             tls_certificate_set_copy(&cert->issuer_country, &buffer[pos], length);
                         else
@@ -11731,7 +11732,7 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                         if (_is_oid(oid, subject_oid, 3))
                             tls_certificate_set_copy(&cert->issuer_subject, &buffer[pos], length);
                     } else
-                    if (_is_field(fields, owner_id)) {
+                    if (_is_field(fields, level, owner_id)) {
                         if (_is_oid(oid, country_oid, 3))
                             tls_certificate_set_copy(&cert->country, &buffer[pos], length);
                         else
