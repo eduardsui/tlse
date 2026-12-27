@@ -199,6 +199,7 @@ typedef enum {
     user_canceled = 90,
     no_renegotiation = 100,
     unsupported_extension = 110,
+    certificate_required = 116,
     no_error = 255
 } TLSAlertDescription;
 
