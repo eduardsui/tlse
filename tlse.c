@@ -4577,9 +4577,10 @@ void tls_certificate_set_copy_date(unsigned char **member, const unsigned char *
         return;
     TLS_FREE(*member);
     if (len > 4) {
+        /*  UTCTime: the year has 2 digits, 50 - 99 is 19xx (RFC 5280, 4.1.2.5.1) */
         *member = (unsigned char *)TLS_MALLOC(len + 3);
         if (*member) {
-            if (val[0] == '9') {
+            if (val[0] >= '5') {
                 (*member)[0]='1';
                 (*member)[1]='9';
             } else {
@@ -4587,7 +4588,7 @@ void tls_certificate_set_copy_date(unsigned char **member, const unsigned char *
                 (*member)[1]='0';
             }
             memcpy(*member + 2, val, len);
-            (*member)[len] = 0;
+            (*member)[len + 2] = 0;
         }
     } else
         *member = NULL;
@@ -11794,6 +11795,13 @@ int _private_asn1_parse(struct TLSContext *context, struct TLSCertificate *cert,
                     DEBUG_PRINT0("GENERALIZED TIME: [");
                     DEBUG_DUMP(&buffer[pos], length);
                     DEBUG_PRINT0("]\n");
+
+                    if (_is_field(fields, level, validity_id)) {
+                        if (idx == 1)
+                            tls_certificate_set_copy(&cert->not_before, &buffer[pos], length);
+                        else
+                            tls_certificate_set_copy(&cert->not_after, &buffer[pos], length);
+                    }
                     break;
                 case 0x13:
                     /*  printable string */
