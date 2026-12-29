@@ -12349,6 +12349,36 @@ struct TLSPacket *tls_build_certificate_verify(struct TLSContext *context) {
 }
 #endif
 
+#ifdef TLS_ECDSA_SUPPORTED
+/*  compare common name and organization, a missing name is not a match */
+static int _private_tls_certificate_issued_by(struct TLSCertificate *cert, struct TLSCertificate *issuer) {
+    if ((!cert->issuer_subject) && (!cert->issuer_entity))
+        return 0;
+    if ((!cert->issuer_subject) != (!issuer->subject) || (!cert->issuer_entity) != (!issuer->entity))
+        return 0;
+    if ((cert->issuer_subject) && (strcmp((const char *)cert->issuer_subject, (const char *)issuer->subject)))
+        return 0;
+    if ((cert->issuer_entity) && (strcmp((const char *)cert->issuer_entity, (const char *)issuer->entity)))
+        return 0;
+    return 1;
+}
+
+/*  both an ECC and a RSA chain may be loaded, select the certificates for the negotiated cipher */
+static int _private_tls_must_send_certificate(struct TLSCertificate **certificates, int index, int is_ecdsa) {
+    struct TLSCertificate *cert = certificates[index];
+    struct TLSCertificate *previous;
+    if ((!cert) || (!cert->der_len))
+        return 0;
+    if ((is_ecdsa != 0) == (cert->ec_algorithm != 0))
+        return 1;
+    /*  an issuer may use another key type than the certificate it signed */
+    if ((!index) || (!_private_tls_must_send_certificate(certificates, index - 1, is_ecdsa)))
+        return 0;
+    previous = certificates[index - 1];
+    return (!_private_tls_certificate_issued_by(previous, previous)) && (_private_tls_certificate_issued_by(previous, cert));
+}
+#endif
+
 struct TLSPacket *tls_build_certificate(struct TLSContext *context) {
     int delta;
 #ifdef TLS_ECDSA_SUPPORTED
@@ -12378,24 +12408,10 @@ struct TLSPacket *tls_build_certificate(struct TLSContext *context) {
             if (certificates[i] && certificates[i]->der_len)
                 all_certificate_size += certificates[i]->der_len + delta;
         }
-    } else if (is_ecdsa) {
-        for (i = 0; i < certificates_count; i++) {
-            struct TLSCertificate *cert = certificates[i];
-            if ((cert) && (cert->der_len) && (cert->ec_algorithm))
-                all_certificate_size += cert->der_len + delta;
-        }
-        if (!all_certificate_size) {
-            for (i = 0; i < certificates_count; i++) {
-                struct TLSCertificate *cert = certificates[i];
-                if ((cert) && (cert->der_len))
-                    all_certificate_size += cert->der_len + delta;
-            }
-        }
     } else {
         for (i = 0; i < certificates_count; i++) {
-            struct TLSCertificate *cert = certificates[i];
-            if ((cert) && (cert->der_len) && (!cert->ec_algorithm))
-                all_certificate_size += cert->der_len + delta;
+            if (_private_tls_must_send_certificate(certificates, i, is_ecdsa))
+                all_certificate_size += certificates[i]->der_len + delta;
         }
     }
 #else
@@ -12427,11 +12443,7 @@ struct TLSPacket *tls_build_certificate(struct TLSContext *context) {
         struct TLSCertificate *cert = certificates[i];
         if ((cert) && (cert->der_len)) {
 #ifdef TLS_ECDSA_SUPPORTED
-            /*  is RSA certificate ? */
-            if (context->is_server && (is_ecdsa) && (!cert->ec_algorithm))
-                continue;
-            /*  is ECC certificate ? */
-            if (context->is_server && (!is_ecdsa) && (cert->ec_algorithm))
+            if (context->is_server && (!_private_tls_must_send_certificate(certificates, i, is_ecdsa)))
                 continue;
 #endif
             /*  2 times -> one certificate */
