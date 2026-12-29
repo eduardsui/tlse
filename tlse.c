@@ -10031,6 +10031,8 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
                     context->certificates = context->client_certificates;
                     context->certificates_count = context->client_certificates_count;
                     context->request_client_certificate = 1;
+                    /*  DTLS-SRTP: the peer is identified only by its certificate */
+                    context->verify_mode = TLS_VERIFY_PEER_FLAG | TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG;
 
                     context->client_certificates = NULL;
                     context->client_certificates_count = 0;
@@ -14049,8 +14051,11 @@ int tls_peerconnection_load_keys(struct TLSRTCPeerConnection *channel, const uns
         tls_srtp_set(channel->context);
         tls_add_alpn(channel->context, "webrtc");
 
-        if (channel->context->is_server)
+        if (channel->context->is_server) {
             channel->context->request_client_certificate = 1;
+            /*  the peer is identified only by its certificate */
+            channel->context->verify_mode = TLS_VERIFY_PEER_FLAG | TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG;
+        }
     }
 
     if (tls_load_certificates(channel->context, pem_pub_key, pem_pub_key_size) < 0)
@@ -14224,12 +14229,15 @@ int tls_peerconnection_iterate(struct TLSRTCPeerConnection *channel, unsigned ch
         unsigned short type;
         DEBUG_PRINT0("RECEIVED STUN PACKET\n");
 
+        type = ntohs(*(unsigned short *)buf);
+        /*  accept only responses to our own binding request */
+        if ((type == 0x0101) && (memcmp(buf + 8, channel->stun_transcation_id, 12)))
+            return 0;
+
         len = tls_stun_parse(buf, buf_len, channel->local_pwd, strlen(channel->local_pwd), is_ipv6, addr, port, response_buffer);
 
         if ((len >= 0) && (validate_addr))
             *validate_addr = 1;
-
-        type = ntohs(*(unsigned short *)buf);
 
         if ((len <= 0) && (type != 0x0101))
             return len;
