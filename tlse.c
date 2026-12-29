@@ -2015,6 +2015,8 @@ struct TLSContext {
     unsigned char *cached_handshake;
     unsigned int cached_handshake_len;
     unsigned char client_verified;
+    /*  TLS 1.3 client: set after the server CertificateVerify was validated */
+    unsigned char server_verified;
     unsigned short clientsignature;
     /*  handshake messages flags */
     unsigned char hs_messages[11];
@@ -9429,6 +9431,12 @@ int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int
             DEBUG_DUMP_HEX_LABEL("VERIFY", hash_out, out_size);
             return TLS_NOT_VERIFIED;
         }
+        /*  PSK is not supported, so the server must always authenticate with
+            Certificate and CertificateVerify (RFC 8446, section 4.4) */
+        if ((!context->is_server) && ((!context->certificates_count) || (!context->server_verified))) {
+            DEBUG_PRINT0("FINISHED RECEIVED FROM UNAUTHENTICATED SERVER\n");
+            return TLS_UNEXPECTED_MESSAGE;
+        }
         if (context->is_server) {
             res += size;
             _private_tls13_key(context, 0);
@@ -9564,6 +9572,8 @@ int tls_parse_verify_tls13(struct TLSContext *context, const unsigned char *buf,
     }
     if (context->is_server)
         context->client_verified = 1;
+    else
+        context->server_verified = 1;
     return buf_len;
 }
 #endif
