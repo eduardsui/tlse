@@ -13290,14 +13290,12 @@ int tls_stun_parse(unsigned char *msg, int len, char *pwd, int pwd_len, unsigned
     hash_state md5_state;
     int stun_message_len;
     unsigned char secret[16];
-    char key[0x4CE];
     unsigned char *username;
     int username_len;
     unsigned char *realm;
     int realm_len;
     unsigned char *nonce;
     int nonce_len;
-    char *ptr;
     int validated;
     uint32_t priority;
     /*  not a stun message? */
@@ -13407,30 +13405,13 @@ int tls_stun_parse(unsigned char *msg, int len, char *pwd, int pwd_len, unsigned
                 *(unsigned short *)&stun_message[2] = htons(stun_message_len + attr_len + 4 - 20);
 
                 if ((realm) && (realm_len > 0)) {
-                    ptr = key;
-                    memcpy(ptr, username, username_len);
-                    ptr += username_len;
-
-                    *ptr = ':';
-                    ptr ++;
-
-                    if ((realm) && (realm_len > 0)) {
-                        memcpy(ptr, realm, realm_len);
-                        ptr += username_len;
-                        *ptr = ':';
-                        ptr ++;
-                    }
-
-                    memcpy(ptr, pwd, pwd_len);
-                    ptr += pwd_len;
-
-                    *ptr = 0;
-
-
-                    DEBUG_PRINT1("KEY: %s\n", key);
-
+                    /*  key = MD5(username ":" realm ":" password) */
                     md5_init(&md5_state);
-                    md5_process(&md5_state, (unsigned char *)key, strlen(key));
+                    md5_process(&md5_state, username, username_len);
+                    md5_process(&md5_state, (const unsigned char *)":", 1);
+                    md5_process(&md5_state, realm, realm_len);
+                    md5_process(&md5_state, (const unsigned char *)":", 1);
+                    md5_process(&md5_state, (unsigned char *)pwd, pwd_len);
                     md5_done(&md5_state, md5_hash);
 
                     DEBUG_DUMP_HEX_LABEL("HASH", md5_hash, 16);
