@@ -4601,7 +4601,7 @@ void tls_certificate_set_copy_date(unsigned char **member, const unsigned char *
 }
 
 void tls_certificate_set_key(struct TLSCertificate *cert, const unsigned char *val, int len) {
-    if ((!val[0]) && (len % 2)) {
+    if ((len > 0) && (!val[0]) && (len % 2)) {
         val++;
         len--;
     }
@@ -4617,7 +4617,7 @@ void tls_certificate_set_priv(struct TLSCertificate *cert, const unsigned char *
 }
 
 void tls_certificate_set_sign_key(struct TLSCertificate *cert, const unsigned char *val, int len) {
-    if (!val[0]) {
+    if ((len > 0) && (!val[0])) {
         val++;
         len--;
     }
