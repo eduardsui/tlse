@@ -1946,6 +1946,9 @@ struct DTLSData {
     char *remote_fingerprint;
 };
 
+#define TLS_VERIFY_PEER_FLAG               0x01
+#define TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG 0x02
+
 struct TLSContext {
     unsigned char remote_random[TLS_CLIENT_RANDOM_SIZE];
     unsigned char local_random[TLS_SERVER_RANDOM_SIZE];
@@ -2002,6 +2005,7 @@ struct TLSContext {
     unsigned char exportable_size;
     char *sni;
     unsigned char request_client_certificate;
+    unsigned int verify_mode;
     unsigned char dtls;
     unsigned short dtls_epoch_local;
     unsigned short dtls_epoch_remote;
@@ -5782,8 +5786,14 @@ int tls_established(struct TLSContext *context) {
         if (context->critical_error)
             return -1;
 
-        if (context->connection_status == 0xFF)
+        if (context->connection_status == 0xFF) {
+            if (context->is_server &&
+                (context->verify_mode & TLS_VERIFY_PEER_FLAG) &&
+                (context->verify_mode & TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG) &&
+                (!context->client_verified))
+                return -1;
             return 1;
+        }
 
 #ifdef TLS_12_FALSE_START
         /*  allow false start */
@@ -5895,6 +5905,7 @@ struct TLSContext *tls_accept(struct TLSContext *context) {
         child->alpn = context->alpn;
         child->alpn_count = context->alpn_count;
         child->request_client_certificate = context->request_client_certificate;
+        child->verify_mode = context->verify_mode;
     }
     return child;
 }
@@ -8656,11 +8667,41 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
     int idx;
     int valid_certificate;
     int res = 0;
-    CHECK_SIZE(3, buf_len, TLS_NEED_MORE_DATA)
+    CHECK_SIZE(3, buf_len, TLS_BROKEN_PACKET)
     size_of_all_certificates = buf[0] * 0x10000 + buf[1] * 0x100 + buf[2];
 
-    if (size_of_all_certificates <= 4)
+#ifdef WITH_TLS_13
+    if ((context->version == TLS_V13) || (context->version == DTLS_V13)) {
+        if (size_of_all_certificates < 4)
+            return TLS_BROKEN_PACKET;
+    } else
+#endif
+    {
+        if (size_of_all_certificates < 3)
+            return TLS_BROKEN_PACKET;
+    }
+
+    if (size_of_all_certificates <= 4) {
+        if (!context->dtls) {
+            if (buf_len != (int)(3 + size_of_all_certificates))
+                return TLS_BROKEN_PACKET;
+#ifdef WITH_TLS_13
+            if ((context->version == TLS_V13) || (context->version == DTLS_V13)) {
+                /*  TLS 1.3 empty Certificate: context_len=0, certificate_list_len=0 */
+                if (size_of_all_certificates != 4 || buf[3] != 0 ||
+                    buf[4] != 0 || buf[5] != 0 || buf[6] != 0)
+                    return TLS_BROKEN_PACKET;
+            } else
+#endif
+            {
+                /*  TLS 1.2 empty Certificate: certificate_list_len=0 */
+                if (size_of_all_certificates != 3 ||
+                    buf[3] != 0 || buf[4] != 0 || buf[5] != 0)
+                    return TLS_BROKEN_PACKET;
+            }
+        }
         return 3 + size_of_all_certificates;
+    }
     res += 3;
     if (context->dtls) {
         int dtls_check = _private_dtls_check_packet(context, buf, buf_len);
@@ -8670,16 +8711,20 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
     }
 #ifdef WITH_TLS_13
     if ((context->version == TLS_V13) || (context->version == DTLS_V13)) {
-        int context_size = buf[res];
+        int context_size;
+        CHECK_SIZE(res + 1, buf_len, TLS_BROKEN_PACKET)
+        context_size = buf[res];
         res++;
-        /*  must be 0 */
+        CHECK_SIZE(context_size, buf_len - res, TLS_BROKEN_PACKET)
+        if (size_of_all_certificates < (unsigned int)(1 + context_size))
+            return TLS_BROKEN_PACKET;
         if (context_size)
             res += context_size;
-        size_of_all_certificates --;
+        size_of_all_certificates -= (unsigned int)(1 + context_size);
     }
 #endif
 
-    CHECK_SIZE(size_of_all_certificates, buf_len - res, TLS_NEED_MORE_DATA);
+    CHECK_SIZE(size_of_all_certificates, buf_len - res, TLS_BROKEN_PACKET);
     size = size_of_all_certificates;
 
     idx = 0;
@@ -8690,10 +8735,14 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
         int res2;
         unsigned int remaining;
         idx++;
-        CHECK_SIZE(3, buf_len - res, TLS_NEED_MORE_DATA);
+        if (size < 3)
+            return TLS_BROKEN_PACKET;
+        CHECK_SIZE(3, buf_len - res, TLS_BROKEN_PACKET);
         certificate_size = buf[res] * 0x10000 + buf[res + 1] * 0x100 + buf[res + 2];
         res += 3;
-        CHECK_SIZE(certificate_size, buf_len - res, TLS_NEED_MORE_DATA)
+        CHECK_SIZE(certificate_size, buf_len - res, TLS_BROKEN_PACKET)
+        if (certificate_size > (unsigned int)(size - 3))
+            return TLS_BROKEN_PACKET;
         /*  load chain */
         certificates_in_chain = 0;
         res2 = res;
@@ -8701,17 +8750,19 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
         do {
             unsigned int certificate_size2;
             struct TLSCertificate *cert;
-            /*  Check res2 so that it never becomes larger than the input buffer */
-            CHECK_SIZE(res2, buf_len, TLS_NEED_MORE_DATA)
-            if (remaining <= 3)
-                break;
+            if (remaining < 3) {
+                DEBUG_PRINT1("Truncated certificate entry (%i bytes remaining)\n", (int)remaining);
+                return TLS_BROKEN_PACKET;
+            }
             certificates_in_chain++;
+            /*  Check res2 so that it never becomes larger than the input buffer */
+            CHECK_SIZE(res2 + 3, buf_len, TLS_BROKEN_PACKET)
             certificate_size2 = buf[res2] * 0x10000 + buf[res2 + 1] * 0x100 + buf[res2 + 2];
             res2 += 3;
             remaining -= 3;
-            if (certificate_size2 > remaining) {
+            if (certificate_size2 == 0 || certificate_size2 > remaining) {
                 DEBUG_PRINT2("Invalid certificate size (%i from %i bytes remaining)\n", certificate_size2, remaining);
-                break;
+                return TLS_BROKEN_PACKET;
             }
             remaining -= certificate_size2;
 
@@ -8754,7 +8805,7 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
                             break;
                         snprintf(buffer, buf_len_, "%02X", (unsigned int)hash[i]);
                         buffer += 2;
-                        buf_len -= 2;
+                        buf_len_ -= 2;
                     }
                     if (strcmp(buffer_data, context->dtls_data->remote_fingerprint)) {
                         DEBUG_PRINT2("PEER CERTIFICATE FINGERPRINT VALIDATION FAILED, computed %s, expected %s\n", buffer_data, context->dtls_data->remote_fingerprint);
@@ -8782,30 +8833,33 @@ int tls_parse_certificate(struct TLSContext *context, const unsigned char *buf, 
 #ifdef WITH_TLS_13
             /*  extension */
             if ((context->version == TLS_V13) || (context->version == DTLS_V13)) {
-                if (remaining >= 2) {
-                    unsigned short size_;
-                    /*  ignore extensions */
-                    remaining -= 2;
-                    size_ = ntohs(*(const unsigned short *)&buf[res2]);
-                    if ((size_) && (size_ <= remaining)) {
-                        res2 += size_;
-                        remaining -= size_;
-                    }
-                    res2 += 2;
+                unsigned short size_;
+                if (remaining < 2)
+                    return TLS_BROKEN_PACKET;
+                remaining -= 2;
+                size_ = ntohs(*(const unsigned short *)&buf[res2]);
+                if (size_ > remaining)
+                    return TLS_BROKEN_PACKET;
+                if (size_) {
+                    res2 += size_;
+                    remaining -= size_;
                 }
+                res2 += 2;
             }
 #endif
         } while (remaining > 0);
         if (remaining) {
             DEBUG_PRINT1("Extra %i bytes after certificate\n", remaining);
+            return TLS_BROKEN_PACKET;
         }
-        size -= certificate_size + 3;
+        size -= (int)(certificate_size + 3);
         res += certificate_size;
     }
     if (!valid_certificate)
         return TLS_UNSUPPORTED_CERTIFICATE;
     if (res != buf_len) {
         DEBUG_PRINT2("Warning: %i bytes read from %i byte buffer\n", (int)res, (int)buf_len);
+        return TLS_BROKEN_PACKET;
     }
     return res;
 }
@@ -9277,6 +9331,45 @@ int tls_parse_server_hello_done(struct TLSContext *context, const unsigned char 
     return res;
 }
 
+static int _private_tls_client_auth_failed(struct TLSContext *context) {
+    if ((!context) || (!context->is_server))
+        return 0;
+    if ((context->verify_mode & TLS_VERIFY_PEER_FLAG) &&
+        (context->verify_mode & TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG) &&
+        (!context->client_verified))
+        return 1;
+    if (context->client_certificates_count && (!context->client_verified))
+        return 1;
+    return 0;
+}
+
+static int _private_tls_fail_client_auth(struct TLSContext *context) {
+    unsigned char alert_code = bad_certificate;
+    unsigned char cipher_spec_set = context->cipher_spec_set;
+    int is_tls13 = 0;
+#ifdef WITH_TLS_13
+    is_tls13 = (context->version == TLS_V13) || (context->version == DTLS_V13);
+#endif
+    if ((context->verify_mode & TLS_VERIFY_PEER_FLAG) &&
+        (context->verify_mode & TLS_VERIFY_FAIL_IF_NO_PEER_CERT_FLAG) &&
+        (!context->client_certificates_count) && (!context->client_verified)) {
+        if (is_tls13)
+            alert_code = certificate_required;
+        else
+            alert_code = handshake_failure;
+    }
+    /*  TLS 1.2: the server has not sent its own ChangeCipherSpec yet, so the
+        fatal alert must be sent in plaintext (client CCS only enables the
+        client->server cipher). TLS 1.3 alerts are encrypted as usual. */
+    if (!is_tls13)
+        context->cipher_spec_set = 0;
+    _private_tls_write_packet(tls_build_alert(context, 1, alert_code));
+    if (!is_tls13)
+        context->cipher_spec_set = cipher_spec_set;
+    context->critical_error = 1;
+    return TLS_BAD_CERTIFICATE;
+}
+
 int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int buf_len, unsigned int *write_packets) {
     int res;
     unsigned int size;
@@ -9289,7 +9382,7 @@ int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int
 
     res = 0;
     *write_packets = 0;
-    CHECK_SIZE(3, buf_len, TLS_NEED_MORE_DATA)
+    CHECK_SIZE(3, buf_len, TLS_BROKEN_PACKET)
 
     size = buf[0] * 0x10000 + buf[1] * 0x100 + buf[2];
     res += 3;
@@ -9305,7 +9398,7 @@ int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int
         return TLS_BROKEN_PACKET;
     }
 
-    CHECK_SIZE(size, buf_len - res, TLS_NEED_MORE_DATA);
+    CHECK_SIZE(size, buf_len - res, TLS_BROKEN_PACKET);
 
 
     hash_len = _private_tls_get_hash(context, hash);
@@ -9337,11 +9430,13 @@ int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int
             return TLS_NOT_VERIFIED;
         }
         if (context->is_server) {
-            context->connection_status = 0xFF;
             res += size;
             _private_tls13_key(context, 0);
             context->local_sequence_number = 0;
             context->remote_sequence_number = 0;
+            if (_private_tls_client_auth_failed(context))
+                return _private_tls_fail_client_auth(context);
+            context->connection_status = 0xFF;
             return res;
         }
     } else
@@ -9389,9 +9484,11 @@ int tls_parse_finished(struct TLSContext *context, const unsigned char *buf, int
 #endif
         TLS_FREE(out);
     }
-    if (context->is_server)
+    if (context->is_server) {
+        if (_private_tls_client_auth_failed(context))
+            return _private_tls_fail_client_auth(context);
         *write_packets = 3;
-    else
+    } else
         context->connection_status = 0xFF;
     res += size;
     return res;
@@ -9405,10 +9502,10 @@ int tls_parse_verify_tls13(struct TLSContext *context, const unsigned char *buf,
     unsigned short signature;
     unsigned short signature_size;
     int valid;
-    CHECK_SIZE(7, buf_len, TLS_NEED_MORE_DATA)
+    CHECK_SIZE(7, buf_len, TLS_BROKEN_PACKET)
     size = buf[0] * 0x10000 + buf[1] * 0x100 + buf[2];
 
-    if (size < 2)
+    if (size < 4)
         return TLS_BROKEN_PACKET;
 
     /*  first 64 bytes to 0x20 (32) */
@@ -9427,7 +9524,9 @@ int tls_parse_verify_tls13(struct TLSContext *context, const unsigned char *buf,
     signature = ntohs(*(const unsigned short *)&buf[3]);
     signature_size = ntohs(*(const unsigned short *)&buf[5]);
     valid = 0;
-    CHECK_SIZE(7 + signature_size, buf_len, TLS_NEED_MORE_DATA)
+    if (size != (unsigned int)(4 + signature_size))
+        return TLS_BROKEN_PACKET;
+    CHECK_SIZE(7 + signature_size, buf_len, TLS_BROKEN_PACKET)
     switch (signature) {
 #ifdef TLS_ECDSA_SUPPORTED
         case 0x0403:
@@ -10004,9 +10103,6 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
                         if (context->is_server) {
                             if ((certificate_verify) && (context->client_certificates_count))
                                 certificate_verify_alert = certificate_verify(context, context->client_certificates, context->client_certificates_count);
-                            /*  empty certificates are permitted for client */
-                            if (payload_res == 0)
-                                payload_res = 1;
                         } else {
                             if ((certificate_verify) && (context->certificates_count))
                                 certificate_verify_alert = certificate_verify(context, context->certificates, context->certificates_count);
@@ -10021,9 +10117,6 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
                         payload_res = tls_parse_certificate(context, buf + 1, payload_size, 1);
                         if ((certificate_verify) && (context->client_certificates_count))
                             certificate_verify_alert = certificate_verify(context, context->client_certificates, context->client_certificates_count);
-                        /*  empty certificates are permitted for client */
-                        if (payload_res == 0)
-                            payload_res = 1;
                     } else {
                         payload_res = tls_parse_certificate(context, buf + 1, payload_size, 0);
                         if ((certificate_verify) && (context->certificates_count))
@@ -10146,6 +10239,7 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
         if (certificate_verify_alert != no_error) {
             _private_tls_write_packet(tls_build_alert(context, 1, certificate_verify_alert));
             context->critical_error = 1;
+            return TLS_BAD_CERTIFICATE;
         }
 
         if (payload_res < 0) {
@@ -10170,9 +10264,9 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
                     break;
                 case TLS_BAD_CERTIFICATE:
                     if (context->is_server) {
-                        /*  bad client certificate, continue */
-                        _private_tls_write_packet(tls_build_alert(context, 0, bad_certificate));
-                        payload_res = 0;
+                        if (!context->critical_error)
+                            _private_tls_write_packet(tls_build_alert(context, 1, bad_certificate));
+                        context->critical_error = 1;
                     } else
                         _private_tls_write_packet(tls_build_alert(context, 1, bad_certificate));
                     break;
@@ -10190,15 +10284,12 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
                     payload_res = 0;
                     break;
                 case TLS_DECRYPTION_FAILED:
-                    _private_tls_write_packet(tls_build_alert(context, 1, decryption_failed_RESERVED));
+                    _private_tls_write_packet(tls_build_alert(context, 1, decrypt_error));
                     break;
             }
             if (payload_res < 0)
                 return payload_res;
         }
-        if (certificate_verify_alert != no_error)
-            payload_res = TLS_BAD_CERTIFICATE;
-
         /*  except renegotiation */
         switch (write_packets) {
             case 1:
@@ -14264,6 +14355,8 @@ struct TLSContext *SSL_new(struct TLSContext *context) {
         return NULL;
     if (context->is_server) {
         struct TLSContext *ctx = tls_accept(context);
+        if (!ctx)
+            return NULL;
         if (context->user_data) {
             ctx->user_data = (SSLUserData *)TLS_MALLOC(sizeof(SSLUserData));
             memset(ctx->user_data, 0, sizeof(SSLUserData));
@@ -14486,10 +14579,17 @@ void SSL_CTX_set_verify(struct TLSContext *context, int mode, tls_validation_fun
         memset(ssl_data, 0, sizeof(SSLUserData));
         context->user_data = ssl_data;
     }
-    if (mode == SSL_VERIFY_NONE)
+    if (mode == SSL_VERIFY_NONE) {
         ssl_data->certificate_verify = NULL;
-    else
-        ssl_data->certificate_verify = verify_callback;
+        context->verify_mode = 0;
+        if (context->is_server)
+            context->request_client_certificate = 0;
+    } else {
+        context->verify_mode = (unsigned int)mode;
+        ssl_data->certificate_verify = verify_callback ? verify_callback : tls_default_verify;
+        if (context->is_server && (mode & SSL_VERIFY_PEER))
+            context->request_client_certificate = 1;
+    }
 }
 
 int _private_tls_safe_read(struct TLSContext *context, void *buffer, int buf_size) {
@@ -14519,17 +14619,25 @@ int SSL_accept(struct TLSContext *context) {
         return res;
     if (context->critical_error)
         return TLS_GENERIC_ERROR;
-    if (tls_established(context) == 1)
+    res = tls_established(context);
+    if (res == 1)
         return 1;
+    if (res < 0)
+        return TLS_BAD_CERTIFICATE;
     while ((read_size = _private_tls_safe_read(context, (char *)client_message, sizeof(client_message))) > 0) {
         res = tls_consume_stream(context, client_message, read_size, ssl_data->certificate_verify);
-        if (res < 0)
+        if (res < 0) {
+            _tls_ssl_private_send_pending(ssl_data->fd, context);
             return res;
+        }
         res = _tls_ssl_private_send_pending(ssl_data->fd, context);
         if (res < 0)
             return res;
-        if (tls_established(context) == 1)
+        res = tls_established(context);
+        if (res == 1)
             return 1;
+        if (res < 0)
+            return TLS_BAD_CERTIFICATE;
     }
     if (read_size <= 0)
         return TLS_BROKEN_CONNECTION;
