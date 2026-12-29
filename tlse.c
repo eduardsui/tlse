@@ -1634,6 +1634,8 @@ struct TLSCertificate {
     unsigned int der_len;
     unsigned char *bytes;
     unsigned int len;
+    /*  may sign other certificates (basicConstraints cA, keyUsage keyCertSign) */
+    unsigned char is_ca;
 };
 
 typedef struct {
@@ -11349,7 +11351,7 @@ int tls_certificate_chain_is_valid(struct TLSCertificate **certificates, int len
         if ((!certificates[i + 1]) || (!(certificates[i + 1]->fingerprint)))
             break;
 
-        if (!tls_certificate_verify_signature(certificates[i], certificates[i+1]))
+        if ((!certificates[i + 1]->is_ca) || (!tls_certificate_verify_signature(certificates[i], certificates[i+1])))
             return bad_certificate;
     }
     return 0;
@@ -11412,6 +11414,8 @@ int tls_certificate_chain_is_valid_root(struct TLSContext *context, struct TLSCe
             if (visited[candidate])
                 continue;
             issuer = certificates[candidate];
+            if (!issuer->is_ca)
+                continue;
             if (_private_tls_certificate_issuer_matches(certificate, issuer) &&
                 _private_tls_certificate_verify_signature(certificate, issuer, 1)) {
                 visited[candidate] = 1;
@@ -11421,6 +11425,90 @@ int tls_certificate_chain_is_valid_root(struct TLSContext *context, struct TLSCe
     }
     TLS_FREE(pending);
     return result;
+}
+
+/*  read one DER element, return its total size or 0 on error */
+static unsigned int _private_tls_der_element(const unsigned char *buffer, unsigned int size, unsigned char tag, const unsigned char **value, unsigned int *value_len) {
+    unsigned int octets;
+    unsigned int length;
+    if ((size < 2) || ((tag) && (buffer[0] != tag)))
+        return 0;
+    octets = 0;
+    length = asn1_get_len(buffer + 1, size - 1, &octets);
+    if ((!octets) || (octets > 5) || (octets > size - 1) || (length > size - 1 - octets))
+        return 0;
+    /*  asn1_get_len returns 0 for lengths it rejects */
+    if ((!length) && (buffer[1]))
+        return 0;
+    *value = buffer + 1 + octets;
+    *value_len = length;
+    return 1 + octets + length;
+}
+
+/*  RFC 5280, 4.2.1.3 and 4.2.1.9: only a certificate with basicConstraints cA
+    (and keyCertSign, if keyUsage is present) may be used to verify other certificates */
+static int _private_tls_certificate_is_ca(const unsigned char *der, unsigned int size) {
+    const unsigned char *data;
+    const unsigned char *extension;
+    const unsigned char *value;
+    const unsigned char *oid;
+    unsigned int len;
+    unsigned int extension_len;
+    unsigned int value_len;
+    unsigned int oid_len;
+    unsigned int consumed;
+    int ca = 0;
+    int may_sign = 1;
+
+    /*  Certificate, TBSCertificate */
+    if ((!_private_tls_der_element(der, size, 0x30, &data, &len)) || (!_private_tls_der_element(data, len, 0x30, &data, &len)))
+        return 0;
+    /*  find extensions [3] */
+    while ((len) && (data[0] != 0xA3)) {
+        consumed = _private_tls_der_element(data, len, 0, &value, &value_len);
+        if (!consumed)
+            return 0;
+        data += consumed;
+        len -= consumed;
+    }
+    if ((!_private_tls_der_element(data, len, 0xA3, &data, &len)) || (!_private_tls_der_element(data, len, 0x30, &data, &len)))
+        return 0;
+    while (len) {
+        consumed = _private_tls_der_element(data, len, 0x30, &extension, &extension_len);
+        if (!consumed)
+            return 0;
+        data += consumed;
+        len -= consumed;
+
+        consumed = _private_tls_der_element(extension, extension_len, 0x06, &oid, &oid_len);
+        if (!consumed)
+            return 0;
+        extension += consumed;
+        extension_len -= consumed;
+        /*  critical flag (optional) */
+        if ((extension_len) && (extension[0] == 0x01)) {
+            consumed = _private_tls_der_element(extension, extension_len, 0x01, &value, &value_len);
+            if (!consumed)
+                return 0;
+            extension += consumed;
+            extension_len -= consumed;
+        }
+        if (!_private_tls_der_element(extension, extension_len, 0x04, &extension, &extension_len))
+            return 0;
+        if ((oid_len != 3) || (oid[0] != 0x55) || (oid[1] != 0x1D))
+            continue;
+        if (oid[2] == 0x13) {
+            /*  basicConstraints */
+            if (!_private_tls_der_element(extension, extension_len, 0x30, &extension, &extension_len))
+                return 0;
+            ca = (_private_tls_der_element(extension, extension_len, 0x01, &value, &value_len)) && (value_len == 1) && (value[0]);
+        } else
+        if (oid[2] == 0x0F) {
+            /*  keyUsage, bit 5 is keyCertSign */
+            may_sign = (_private_tls_der_element(extension, extension_len, 0x03, &value, &value_len)) && (value_len >= 2) && (value[1] & 0x04);
+        }
+    }
+    return (ca) && (may_sign);
 }
 
 #ifdef TLS_FULL_X509
@@ -11439,6 +11527,7 @@ struct TLSCertificate *asn1_parse(struct TLSContext *context, const unsigned cha
         cert = tls_create_certificate();
         if (cert) {
             cert->version = cert_ctx.version;
+            cert->is_ca = _private_tls_certificate_is_ca(buffer, eaten);
             cert->algorithm;
             cert->key_algorithm;
             cert->ec_algorithm;
@@ -11896,6 +11985,7 @@ struct TLSCertificate *asn1_parse(struct TLSContext *context, const unsigned cha
             _private_asn1_parse(context, cert, buffer, size, 1, fields, NULL, client_cert, top_oid, NULL);
         } else
             _private_asn1_parse(context, cert, buffer, size, 1, fields, NULL, client_cert, NULL, NULL);
+        cert->is_ca = _private_tls_certificate_is_ca(buffer, size);
     }
     return cert;
 }
