@@ -15139,6 +15139,10 @@ int srtp_decrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
     if ((!context) || (!out) || (!out_buffer_len) || (*out_buffer_len < payload_len) || (payload_len < context->tag_size) || (!pt_header) || ((pt_len < 12) && (!rtcp)) || ((pt_len < 8) && (rtcp)))
         return TLS_GENERIC_ERROR;
 
+    /*  SRTCP index, included in payload */
+    if ((rtcp) && (context->mode) && (payload_len < context->tag_size + 4))
+        return TLS_GENERIC_ERROR;
+
     out_len = payload_len;
 
     seq = ntohs(*((unsigned short *)&pt_header[2]));
@@ -15160,8 +15164,6 @@ int srtp_decrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
             /*  ((unsigned cscrhar *)payload)[payload_len - context->tag_size - 4] &= 0x7F; */
             /*  DEBUG_DUMP_HEX_LABEL("MODIFIED PACKET", payload, payload_len); */
             ctr_setiv((unsigned char *)&counter, 16, &context->rtcp_aes);
-            if (payload_len - context->tag_size - 4 < 0)
-                return TLS_GENERIC_ERROR;
             if (ctr_decrypt(payload, out, payload_len - context->tag_size - 4, &context->rtcp_aes))
                 return TLS_GENERIC_ERROR;
         } else {
