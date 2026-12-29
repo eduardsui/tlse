@@ -14322,17 +14322,21 @@ int tls_peerconnection_iterate(struct TLSRTCPeerConnection *channel, unsigned ch
         DEBUG_PRINT0("RECEIVED RTP PACKET\n");
 #ifdef TLS_SRTP
         if (channel->srtp_remote) {
+            /*  the header (including CSRC list and extension) is authenticated, but not encrypted */
+            int header_len = 12 + (buf[0] & 0x0F) * 4;
             DEBUG_DUMP_HEX_LABEL("SRTP", buf, buf_len);
-            if (buf_len > 12) {
+            if ((buf[0] & 0x10) && (buf_len >= header_len + 4))
+                header_len += 4 + (buf[header_len + 2] * 0x100 + buf[header_len + 3]) * 4;
+            if ((buf_len > header_len) && (header_len < 0x4000)) {
                 unsigned char out[0x4000];
-                int out_buffer_len = sizeof(out) - 12;
-                int len = srtp_decrypt(channel->srtp_remote, 0, buf, 12, buf + 12, buf_len - 12, out + 12, &out_buffer_len);
+                int out_buffer_len = sizeof(out) - header_len;
+                int len = srtp_decrypt(channel->srtp_remote, 0, buf, header_len, buf + header_len, buf_len - header_len, out + header_len, &out_buffer_len);
 
                 if (len >= 0) {
-                    memcpy(out, buf, 12);
-                    DEBUG_DUMP_HEX_LABEL("RTP header", out, 12);
-                    DEBUG_DUMP_HEX_LABEL("RTP payload", out + 12, out_buffer_len);
-                    _private_tls_peerconnection_buffer_add(&channel->read_buffer, out, out_buffer_len + 12);
+                    memcpy(out, buf, header_len);
+                    DEBUG_DUMP_HEX_LABEL("RTP header", out, header_len);
+                    DEBUG_DUMP_HEX_LABEL("RTP payload", out + header_len, out_buffer_len);
+                    _private_tls_peerconnection_buffer_add(&channel->read_buffer, out, out_buffer_len + header_len);
                 }
             }
         } else {
