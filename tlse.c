@@ -13433,8 +13433,9 @@ int tls_stun_parse(unsigned char *msg, int len, char *pwd, int pwd_len, unsigned
         memcpy(response_buffer + 28, addr, addr_len);
 
 
+        /*  IPv4 is xor'ed with the magic cookie, IPv6 with the cookie followed by the transaction ID */
         for (i = 0; i < addr_len; i ++)
-            response_buffer[28 + i] ^= response_buffer[4 + i % 4];
+            response_buffer[28 + i] ^= response_buffer[4 + i];
 
         buffer_index = 28 + addr_len;
 
