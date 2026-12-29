@@ -10604,8 +10604,15 @@ int tls_parse_message(struct TLSContext *context, unsigned char *buf, int buf_le
     }
 #endif
     if ((context->dtls) && (type == TLS_HANDSHAKE)) {
-        if (!dtls_epoch)
+        if (!dtls_epoch) {
+            /*  anyone can send unprotected records, never go back to plaintext
+                once the handshake is finished */
+            if (context->connection_status == 0xFF) {
+                DEBUG_PRINT0("IGNORING UNPROTECTED HANDSHAKE RECORD\n");
+                return header_size + length;
+            }
             context->cipher_spec_set = 0;
+        }
 
         DEBUG_PRINT0("HANDSHAKE RETRANSMISSION DETECTED\n");
     }
