@@ -14977,7 +14977,7 @@ int srtp_encrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
 
     if ((pt_header) && (pt_len >= 12)) {
         seq = ntohs(*((unsigned short *)&pt_header[2]));
-        ssrc = ntohl(*((unsigned long *)&pt_header[8]));
+        ssrc = ntohl(*((uint32_t *)&pt_header[8]));
     }
 
     /*  SRTCP doesn't use the RTP sequence number */
@@ -15054,7 +15054,7 @@ int srtp_decrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
 
     seq = ntohs(*((unsigned short *)&pt_header[2]));
     roc = context->roc;
-    ssrc = rtcp ? ntohl(*((unsigned long *)&pt_header[4])) : ntohl(*((unsigned long *)&pt_header[8]));
+    ssrc = rtcp ? ntohl(*((uint32_t *)&pt_header[4])) : ntohl(*((uint32_t *)&pt_header[8]));
 
     /*  SRTCP doesn't use the RTP sequence number */
     if (!rtcp)
