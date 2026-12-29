@@ -7913,11 +7913,14 @@ int tls_parse_verify_request(struct TLSContext *context, const unsigned char *bu
         return bytes_to_follow;
 
     CHECK_SIZE(bytes_to_follow, buf_len - res, TLS_NEED_MORE_DATA)
+    /*  version and cookie length */
+    CHECK_SIZE(3, bytes_to_follow, TLS_BROKEN_PACKET)
     /*  not used: unsigned short version = ntohs(*(unsigned short *)&buf[res]); */
     res += 2;
     len = buf[res];
     res++;
     TLS_FREE(context->dtls_cookie);
+    context->dtls_cookie = NULL;
     context->dtls_cookie_len = 0;
     if (len) {
         CHECK_SIZE(len, buf_len - res, TLS_NEED_MORE_DATA)
