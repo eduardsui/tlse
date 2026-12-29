@@ -1923,9 +1923,12 @@ void init_curves(void) {
 #endif
 
 struct DTLSFragment {
+    /*  len bytes of message, followed by len flags for the received bytes */
     char *buffer;
     int len;
     int written;
+    unsigned char type;
+    unsigned char seq[2];
 };
 
 struct TLSHandshakeList {
@@ -9955,9 +9958,10 @@ int tls_parse_payload(struct TLSContext *context, const unsigned char *buf, int 
         payload_size = buf[1] * 0x10000 + buf[2] * 0x100 + buf[3] + 3;
         if (context->dtls) {
             payload_size += 8;
-            if (context->dtls_data->fragment) {
-                CHECK_SIZE(payload_size - 11, context->dtls_data->fragment->written, TLS_NEED_MORE_DATA)
-
+            /*  use the reassembled message only if it is complete and it is the current one */
+            if ((context->dtls_data->fragment) && (context->dtls_data->fragment->written == context->dtls_data->fragment->len) &&
+                (context->dtls_data->fragment->type == type) && (context->dtls_data->fragment->len == (int)(payload_size - 11)) &&
+                (buf_len >= 6) && (!memcmp(context->dtls_data->fragment->seq, buf + 4, 2))) {
                 local_buffer[0] = type;
 
                 TLS_24_BIT(local_buffer, 1, context->dtls_data->fragment->written);
@@ -12717,6 +12721,10 @@ int tls_consume_stream(struct TLSContext *context, const unsigned char *buf, int
                 unsigned int data_length;
                 unsigned int fragment_offset;
                 unsigned int fragment_length;
+                if (length < tls_header_size + 12) {
+                    DEBUG_PRINT1("INVALID HANDSHAKE RECORD SIZE: %i\n", length);
+                    return TLS_BROKEN_PACKET;
+                }
                 buffer += tls_header_size;
 
                 data_length = buffer[1] * 0x10000 + buffer[2] * 0x100 + buffer[3];
@@ -12735,29 +12743,46 @@ int tls_consume_stream(struct TLSContext *context, const unsigned char *buf, int
                 }
 
                 if (data_length != fragment_length) {
-                    char *fragment_buffer;
+                    struct DTLSFragment *fragment = context->dtls_data->fragment;
+                    char *received;
+                    unsigned int i;
                     /*  fragmented! */
-                    if (!context->dtls_data->fragment) {
-                        context->dtls_data->fragment = (struct DTLSFragment *)TLS_MALLOC(sizeof(struct DTLSFragment));
-                        if (context->dtls_data->fragment)
-                            memset(context->dtls_data->fragment, 0, sizeof(struct DTLSFragment));
+                    if ((fragment) && ((fragment->type != buffer[0]) || (fragment->len != (int)data_length) || (memcmp(fragment->seq, &buffer[4], 2)))) {
+                        /*  other message, drop the pending one */
+                        TLS_FREE(fragment->buffer);
+                        TLS_FREE(fragment);
+                        fragment = NULL;
+                        context->dtls_data->fragment = NULL;
                     }
 
-                    if (!context->dtls_data->fragment)
-                        return TLS_NO_MEMORY;
+                    if (!fragment) {
+                        fragment = (struct DTLSFragment *)TLS_MALLOC(sizeof(struct DTLSFragment));
+                        if (!fragment)
+                            return TLS_NO_MEMORY;
+                        memset(fragment, 0, sizeof(struct DTLSFragment));
+                        fragment->buffer = (char *)TLS_MALLOC(data_length * 2);
+                        if (!fragment->buffer) {
+                            TLS_FREE(fragment);
+                            return TLS_NO_MEMORY;
+                        }
+                        memset(fragment->buffer, 0, data_length * 2);
+                        fragment->len = data_length;
+                        fragment->type = buffer[0];
+                        memcpy(fragment->seq, &buffer[4], 2);
+                        context->dtls_data->fragment = fragment;
+                    }
 
-                    fragment_buffer = context->dtls_data->fragment->buffer;
+                    /*  fragments may be repeated or may overlap, count every byte once */
+                    memcpy(fragment->buffer + fragment_offset, &buffer[12], fragment_length);
+                    received = fragment->buffer + data_length + fragment_offset;
+                    for (i = 0; i < fragment_length; i++) {
+                        if (!received[i]) {
+                            received[i] = 1;
+                            fragment->written++;
+                        }
+                    }
 
-                    fragment_buffer = (char *)TLS_REALLOC(fragment_buffer, data_length * sizeof(char *));
-                    if (!fragment_buffer)
-                        return TLS_NO_MEMORY;
-
-                    memcpy(fragment_buffer + fragment_offset, &buffer[12], fragment_length);
-                    context->dtls_data->fragment->buffer = fragment_buffer;
-                    context->dtls_data->fragment->len = data_length;
-                    context->dtls_data->fragment->written += fragment_length;
-
-                    if (context->dtls_data->fragment->written != context->dtls_data->fragment->len) {
+                    if (fragment->written != fragment->len) {
                         consumed = length;
                         parse_message = 0;
                     }
