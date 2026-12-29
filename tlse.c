@@ -14925,6 +14925,7 @@ struct SRTPContext {
     unsigned int tag_size;
     unsigned int roc;
     unsigned short seq;
+    unsigned char has_seq;
 
     unsigned char mode;
     unsigned char auth_mode;
@@ -14957,6 +14958,28 @@ struct SRTPContext *srtp_init(unsigned char mode, unsigned char auth_mode) {
         context->auth_mode = auth_mode;
     }
     return context;
+}
+
+/*  RFC 3711, 3.3.1: guess the rollover counter of a packet, packets may be reordered */
+static unsigned int _private_tls_srtp_guess_roc(struct SRTPContext *context, unsigned short seq) {
+    if (!context->has_seq)
+        return context->roc;
+    if (context->seq < 0x8000) {
+        if (((int)seq - (int)context->seq > 0x8000) && (context->roc))
+            return context->roc - 1;
+    } else
+    if ((int)context->seq - 0x8000 > (int)seq)
+        return context->roc + 1;
+    return context->roc;
+}
+
+/*  keep the highest sequence number */
+static void _private_tls_srtp_update_seq(struct SRTPContext *context, unsigned int roc, unsigned short seq) {
+    if ((!context->has_seq) || (roc > context->roc) || ((roc == context->roc) && (seq > context->seq))) {
+        context->roc = roc;
+        context->seq = seq;
+        context->has_seq = 1;
+    }
 }
 
 static int _private_tls_srtp_key_derive(const void *key, int keylen, const void *salt, unsigned char label, void *out, int outlen) {
@@ -15082,11 +15105,12 @@ int srtp_encrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
 
     if ((pt_header) && (pt_len >= 12)) {
         seq = ntohs(*((unsigned short *)&pt_header[2]));
-        ssrc = ntohl(*((unsigned long *)&pt_header[8]));
+        ssrc = ntohl(*((uint32_t *)&pt_header[8]));
     }
 
-    if (seq < context->seq)
-        roc++;
+    /*  SRTCP doesn't use the RTP sequence number */
+    if (!rtcp)
+        roc = _private_tls_srtp_guess_roc(context, seq);
 
     roc_be = htonl(roc);
     if (context->mode) {
@@ -15140,8 +15164,8 @@ int srtp_encrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
         *out_buffer_len += dlen;
         memcpy(out + out_len, digest_out, dlen);
     }
-    context->roc = roc;
-    context->seq = seq;
+    if (!rtcp)
+        _private_tls_srtp_update_seq(context, roc, seq);
     return 0;
 }
 
@@ -15162,10 +15186,11 @@ int srtp_decrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
 
     seq = ntohs(*((unsigned short *)&pt_header[2]));
     roc = context->roc;
-    ssrc = rtcp ? ntohl(*((unsigned long *)&pt_header[4])) : ntohl(*((unsigned long *)&pt_header[8]));
+    ssrc = rtcp ? ntohl(*((uint32_t *)&pt_header[4])) : ntohl(*((uint32_t *)&pt_header[8]));
 
-    if (seq < context->seq)
-        roc++;
+    /*  SRTCP doesn't use the RTP sequence number */
+    if (!rtcp)
+        roc = _private_tls_srtp_guess_roc(context, seq);
 
     roc_be = htonl(roc);
     if (context->mode) {
@@ -15220,8 +15245,8 @@ int srtp_decrypt(struct SRTPContext *context, unsigned char rtcp, const unsigned
     } else {
         memcpy(out, payload, payload_len - context->tag_size);
     }
-    context->seq = seq;
-    context->roc = roc;
+    if (!rtcp)
+        _private_tls_srtp_update_seq(context, roc, seq);
     *out_buffer_len = payload_len - context->tag_size;
     return 0;
 }
